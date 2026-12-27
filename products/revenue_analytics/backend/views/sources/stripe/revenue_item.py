@@ -14,12 +14,64 @@ from products.revenue_analytics.backend.views.sources.helpers import (
 from products.warehouse_sources.backend.facade.contracts import RevenueSourceTable
 from products.warehouse_sources.backend.facade.sources import (
     CHARGE_RESOURCE_NAME as STRIPE_CHARGE_RESOURCE_NAME,
+    INVOICE_PAYMENT_RESOURCE_NAME as STRIPE_INVOICE_PAYMENT_RESOURCE_NAME,
     INVOICE_RESOURCE_NAME as STRIPE_INVOICE_RESOURCE_NAME,
 )
 
 AVERAGE_DAYS_PER_MONTH = 30.44
 AVERAGE_DAYS_PER_MONTH_AST_CONSTANT = ast.Constant(value=AVERAGE_DAYS_PER_MONTH)
 ONE_AST_CONSTANT = ast.Constant(value=1)
+
+
+def _invoice_payment_reference_query(table_name: str, payment_key: str) -> ast.SelectQuery:
+    payment_id = extract_json_string("payment", payment_key)
+    return ast.SelectQuery(
+        select=[payment_id],
+        select_from=ast.JoinExpr(table=ast.Field(chain=[table_name])),
+        where=ast.Call(name="notEmpty", args=[extract_json_string("payment", payment_key)]),
+    )
+
+
+def _charge_not_linked_to_invoice_payment(table_name: str) -> list[ast.Expr]:
+    # Stripe 2025-03-31.basil dropped charge.invoice, so a charge that paid an invoice
+    # is identified through InvoicePayment.payment instead of invoice_id.
+    return [
+        ast.CompareOperation(
+            left=ast.Field(chain=["id"]),
+            right=_invoice_payment_reference_query(table_name, "charge"),
+            op=ast.CompareOperationOp.NotIn,
+        ),
+        ast.Or(
+            exprs=[
+                ast.Call(name="isNull", args=[ast.Field(chain=["payment_intent_id"])]),
+                ast.Call(name="empty", args=[ast.Field(chain=["payment_intent_id"])]),
+                ast.CompareOperation(
+                    left=ast.Field(chain=["payment_intent_id"]),
+                    right=_invoice_payment_reference_query(table_name, "payment_intent"),
+                    op=ast.CompareOperationOp.NotIn,
+                ),
+            ]
+        ),
+    ]
+
+
+def _invoiceless_charge_filters(invoice_payment_table: RevenueSourceTable | None) -> list[ast.Expr]:
+    filters: list[ast.Expr] = [
+        ast.Or(
+            exprs=[
+                ast.Call(name="isNull", args=[ast.Field(chain=["invoice_id"])]),
+                ast.Call(name="empty", args=[ast.Field(chain=["invoice_id"])]),
+            ]
+        ),
+        ast.CompareOperation(
+            left=ast.Field(chain=["status"]),
+            right=ast.Constant(value="succeeded"),
+            op=ast.CompareOperationOp.Eq,
+        ),
+    ]
+    if invoice_payment_table is not None:
+        filters.extend(_charge_not_linked_to_invoice_payment(invoice_payment_table.name))
+    return filters
 
 
 def _calculate_months_for_period(start_timestamp: ast.Expr, end_timestamp: ast.Expr) -> ast.Call:
@@ -107,6 +159,9 @@ def build(handle: SourceHandle) -> BuiltQuery:
     schemas = source.schemas
     invoice_schema = next((schema for schema in schemas if schema.name == STRIPE_INVOICE_RESOURCE_NAME), None)
     charge_schema = next((schema for schema in schemas if schema.name == STRIPE_CHARGE_RESOURCE_NAME), None)
+    invoice_payment_schema = next(
+        (schema for schema in schemas if schema.name == STRIPE_INVOICE_PAYMENT_RESOURCE_NAME), None
+    )
 
     if invoice_schema is None and charge_schema is None:
         return BuiltQuery(
@@ -118,12 +173,16 @@ def build(handle: SourceHandle) -> BuiltQuery:
 
     invoice_table: RevenueSourceTable | None = None
     charge_table: RevenueSourceTable | None = None
+    invoice_payment_table: RevenueSourceTable | None = None
 
     if invoice_schema is not None and invoice_schema.table is not None:
         invoice_table = invoice_schema.table
 
     if charge_schema is not None and charge_schema.table is not None:
         charge_table = charge_schema.table
+
+    if invoice_payment_schema is not None and invoice_payment_schema.table is not None:
+        invoice_payment_table = invoice_payment_schema.table
 
     if invoice_table is None and charge_table is None:
         return BuiltQuery(
@@ -457,21 +516,7 @@ def build(handle: SourceHandle) -> BuiltQuery:
             select_from=ast.JoinExpr(table=ast.Field(chain=[charge_table.name])),
             # Only include succeeded charges because they're the ones that represent revenue
             # and only include charges that don't have an invoice (i.e. one-time charges via Payment Intents)
-            where=ast.And(
-                exprs=[
-                    ast.Or(
-                        exprs=[
-                            ast.Call(name="isNull", args=[ast.Field(chain=["invoice_id"])]),
-                            ast.Call(name="empty", args=[ast.Field(chain=["invoice_id"])]),
-                        ]
-                    ),
-                    ast.CompareOperation(
-                        left=ast.Field(chain=["status"]),
-                        right=ast.Constant(value="succeeded"),
-                        op=ast.CompareOperationOp.Eq,
-                    ),
-                ]
-            ),
+            where=ast.And(exprs=_invoiceless_charge_filters(invoice_payment_table)),
         )
 
     # Combine the queries into a single query

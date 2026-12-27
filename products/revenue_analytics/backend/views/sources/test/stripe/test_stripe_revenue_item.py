@@ -1,8 +1,14 @@
+import csv
+import tempfile
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
-from posthog.test.base import snapshot_clickhouse_queries
+from posthog.test.base import APIBaseTest, ClickhouseTestMixin, snapshot_clickhouse_queries
 
 from parameterized import parameterized
+
+from posthog.schema import CurrencyCode, HogQLQueryModifiers
 
 from posthog.hogql import ast
 from posthog.hogql.query import execute_hogql_query
@@ -13,13 +19,16 @@ from products.revenue_analytics.backend.views.sources.stripe.revenue_item import
     build,
 )
 from products.revenue_analytics.backend.views.sources.test.stripe.base import StripeSourceBaseTest
+from products.warehouse_sources.backend.facade.models import ExternalDataSchema
 from products.warehouse_sources.backend.facade.sources import (
     CHARGE_RESOURCE_NAME,
     CUSTOMER_RESOURCE_NAME,
+    INVOICE_PAYMENT_RESOURCE_NAME,
     INVOICE_RESOURCE_NAME,
     PRODUCT_RESOURCE_NAME,
     SUBSCRIPTION_RESOURCE_NAME,
 )
+from products.warehouse_sources.backend.facade.testing import create_data_warehouse_table_from_csv
 
 
 class TestRevenueItemStripeBuilder(StripeSourceBaseTest):
@@ -140,6 +149,16 @@ class TestRevenueItemStripeBuilder(StripeSourceBaseTest):
         # Print and snapshot for currency conversion case
         self.assertQueryMatchesSnapshot(query_sql, replace_all_numbers=True)
 
+    def test_build_revenue_item_query_excludes_invoice_payment_charges(self):
+        schemas = [CHARGE_RESOURCE_NAME, INVOICE_RESOURCE_NAME, INVOICE_PAYMENT_RESOURCE_NAME]
+        self.setup_stripe_external_data_source(schemas=schemas)
+
+        query_sql = build(self.stripe_handle).query.to_hogql()
+
+        self.assertIn("invoice_id", query_sql)
+        self.assertIn("payment_intent", query_sql)
+        self.assertQueryMatchesSnapshot(query_sql, replace_all_numbers=True)
+
     @parameterized.expand(
         [
             # Same month
@@ -205,3 +224,215 @@ class TestRevenueItemStripeBuilder(StripeSourceBaseTest):
         ).results
 
         assert response[0][0] == 1
+
+
+def _nullable_columns(basic_types: dict[str, str]) -> dict[str, dict[str, str | bool]]:
+    from products.warehouse_sources.backend.facade.hogql import CLICKHOUSE_HOGQL_MAPPING, clean_type
+
+    return {
+        key: {
+            "hogql": CLICKHOUSE_HOGQL_MAPPING[clean_type(value)].__name__,
+            "clickhouse": f"Nullable({value})",
+            "valid": True,
+        }
+        for key, value in basic_types.items()
+    }
+
+
+def _invoice_lines(item_id: str, amount: int) -> str:
+    return (
+        '{"data":[{'
+        f'"id":"{item_id}","amount":{amount},"currency":"usd",'
+        '"discount_amounts":[],"price":{"product":"prod_1"},'
+        '"period":{"start":1735689600,"end":1735689600}'
+        "}]}"
+    )
+
+
+INVOICE_COLUMNS = _nullable_columns(
+    {
+        "id": "String",
+        "paid": "UInt8",
+        "lines": "String",
+        "created": "Int64",
+        "currency": "String",
+        "customer": "String",
+        "subscription": "String",
+        "discount": "String",
+        "status": "String",
+    }
+)
+CHARGE_COLUMNS = _nullable_columns(
+    {
+        "id": "String",
+        "status": "String",
+        "created": "Int64",
+        "invoice": "String",
+        "currency": "String",
+        "customer": "String",
+        "payment_intent": "String",
+        "amount_captured": "Int64",
+    }
+)
+INVOICE_PAYMENT_COLUMNS = _nullable_columns(
+    {
+        "id": "String",
+        "invoice": "String",
+        "payment": "String",
+        "status": "String",
+    }
+)
+
+INVOICE_TEST_BUCKET = "test_storage_bucket-posthog.revenue_analytics.revenue_item.stripe_invoices"
+CHARGE_TEST_BUCKET = "test_storage_bucket-posthog.revenue_analytics.revenue_item.stripe_charges"
+INVOICE_PAYMENT_TEST_BUCKET = "test_storage_bucket-posthog.revenue_analytics.revenue_item.stripe_invoice_payments"
+
+
+class TestStripeRevenueItemInvoicelessCharges(ClickhouseTestMixin, APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.team.base_currency = CurrencyCode.USD.value
+        self.team.save()
+
+        self.invoice_csv = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, newline="")
+        csv.writer(self.invoice_csv).writerows(
+            [
+                ["id", "paid", "lines", "created", "currency", "customer", "subscription", "discount", "status"],
+                [
+                    "in_legacy",
+                    1,
+                    _invoice_lines("il_legacy", 3000),
+                    1735689600,
+                    "usd",
+                    "cus_legacy",
+                    "sub_legacy",
+                    "",
+                    "paid",
+                ],
+                [
+                    "in_basil",
+                    1,
+                    _invoice_lines("il_basil", 12000),
+                    1735689600,
+                    "usd",
+                    "cus_basil",
+                    "sub_basil",
+                    "",
+                    "paid",
+                ],
+                ["in_charge", 1, _invoice_lines("il_charge", 4000), 1735689600, "usd", "cus_charge", "", "", "paid"],
+            ]
+        )
+        self.invoice_csv.close()
+
+        self.charge_csv = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, newline="")
+        csv.writer(self.charge_csv).writerows(
+            [
+                ["id", "status", "created", "invoice", "currency", "customer", "payment_intent", "amount_captured"],
+                ["ch_legacy", "succeeded", 1735689600, "in_legacy", "usd", "cus_legacy", "pi_legacy", 3000],
+                ["ch_basil", "succeeded", 1735689600, "", "usd", "cus_basil", "pi_basil", 12000],
+                ["ch_direct", "succeeded", 1735689600, "", "usd", "cus_charge", "", 4000],
+                ["ch_oneoff", "succeeded", 1735689600, "", "usd", "cus_oneoff", "pi_oneoff", 5000],
+            ]
+        )
+        self.charge_csv.close()
+
+        self.invoice_payment_csv = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, newline="")
+        csv.writer(self.invoice_payment_csv).writerows(
+            [
+                ["id", "invoice", "payment", "status"],
+                ["inpay_legacy", "in_legacy", '{"type":"payment_intent","payment_intent":"pi_legacy"}', "paid"],
+                ["inpay_basil", "in_basil", '{"type":"payment_intent","payment_intent":"pi_basil"}', "paid"],
+                ["inpay_charge", "in_charge", '{"type":"charge","charge":"ch_direct"}', "paid"],
+            ]
+        )
+        self.invoice_payment_csv.close()
+
+        self.invoices_table, self.source, self.credential, _, self.invoices_cleanup = (
+            create_data_warehouse_table_from_csv(
+                Path(self.invoice_csv.name),
+                "stripe_invoice",
+                INVOICE_COLUMNS,
+                INVOICE_TEST_BUCKET,
+                self.team,
+            )
+        )
+        self.charges_table, _, _, _, self.charges_cleanup = create_data_warehouse_table_from_csv(
+            Path(self.charge_csv.name),
+            "stripe_charge",
+            CHARGE_COLUMNS,
+            CHARGE_TEST_BUCKET,
+            self.team,
+            source=self.source,
+            credential=self.credential,
+        )
+        self.invoice_payments_table, _, _, _, self.invoice_payments_cleanup = create_data_warehouse_table_from_csv(
+            Path(self.invoice_payment_csv.name),
+            "stripe_invoicepayment",
+            INVOICE_PAYMENT_COLUMNS,
+            INVOICE_PAYMENT_TEST_BUCKET,
+            self.team,
+            source=self.source,
+            credential=self.credential,
+        )
+
+        for name, table in [
+            (INVOICE_RESOURCE_NAME, self.invoices_table),
+            (CHARGE_RESOURCE_NAME, self.charges_table),
+            (INVOICE_PAYMENT_RESOURCE_NAME, self.invoice_payments_table),
+        ]:
+            ExternalDataSchema.objects.create(
+                team=self.team,
+                name=name,
+                source=self.source,
+                table=table,
+                should_sync=True,
+                last_synced_at="2024-01-01",
+            )
+
+    def tearDown(self):
+        self.invoices_cleanup()
+        self.charges_cleanup()
+        self.invoice_payments_cleanup()
+        for csv_file in [self.invoice_csv, self.charge_csv, self.invoice_payment_csv]:
+            Path(csv_file.name).unlink(missing_ok=True)
+        super().tearDown()
+
+    def _revenue_items(self) -> list[tuple[Any, ...]]:
+        response = execute_hogql_query(
+            query=ast.SelectQuery(
+                select=[
+                    ast.Field(chain=["id"]),
+                    ast.Field(chain=["invoice_id"]),
+                    ast.Field(chain=["amount"]),
+                ],
+                select_from=ast.JoinExpr(
+                    table=ast.Field(chain=[f"stripe.posthog_test.{REVENUE_ITEM_SCHEMA.source_suffix}"])
+                ),
+                order_by=[ast.OrderExpr(expr=ast.Field(chain=["id"]))],
+            ),
+            team=self.team,
+            modifiers=HogQLQueryModifiers(formatCsvAllowDoubleQuotes=True),
+        )
+        return response.results
+
+    def test_counts_invoice_payments_once_and_keeps_invoiceless_charges(self):
+        rows = self._revenue_items()
+        ids = [row[0] for row in rows]
+        total = sum((row[2] for row in rows), Decimal("0"))
+
+        self.assertEqual(ids, ["ch_oneoff", "il_basil", "il_charge", "il_legacy"])
+        self.assertEqual(total, Decimal("240"))
+        self.assertNotIn("ch_legacy", ids)
+        self.assertNotIn("ch_basil", ids)
+        self.assertNotIn("ch_direct", ids)
+
+    def test_legacy_invoice_id_still_excludes_charges_without_invoice_payment(self):
+        ExternalDataSchema.objects.filter(source=self.source, name=INVOICE_PAYMENT_RESOURCE_NAME).delete()
+
+        rows = self._revenue_items()
+        ids = [row[0] for row in rows]
+
+        self.assertIn("il_legacy", ids)
+        self.assertIn("ch_oneoff", ids)
+        self.assertNotIn("ch_legacy", ids)
