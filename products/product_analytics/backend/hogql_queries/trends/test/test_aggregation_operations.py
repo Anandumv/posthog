@@ -345,6 +345,31 @@ def test_get_outer_aggregation(
 
 
 @pytest.mark.parametrize(
+    "math,expected_merge,expected_initial",
+    [
+        [PropertyMathType.MAX, "greatest(acc[i], x[i])", "-inf"],
+        [PropertyMathType.MIN, "least(acc[i], x[i])", "inf"],
+        [PropertyMathType.AVG, "acc[i] + x[i]", "reinterpretAsFloat64(0)"],
+        [PropertyMathType.SUM, "acc[i] + x[i]", "reinterpretAsFloat64(0)"],
+        [BaseMathType.TOTAL, "acc[i] + x[i]", "reinterpretAsFloat64(0)"],
+    ],
+)
+def test_get_array_fold_merge_and_initial(
+    math: Union[BaseMathType, PropertyMathType],
+    expected_merge: str,
+    expected_initial: str,
+):
+    team = Team()
+    series = EventsNode(event="$pageview", math=math)
+    query_date_range = QueryDateRange(date_range=None, interval=None, now=datetime.now(), team=team)
+
+    agg_ops = AggregationOperations(team, series, ChartDisplayType.ACTIONS_LINE_GRAPH, query_date_range, False)
+
+    assert agg_ops.get_array_fold_merge_operation() == expected_merge
+    assert agg_ops.get_array_fold_initial_value() == expected_initial
+
+
+@pytest.mark.parametrize(
     "math,math_group_type_index,expected_group_field",
     [
         [BaseMathType.WEEKLY_ACTIVE, MathGroupTypeIndex.NUMBER_0, "sql(e.$group_0)"],

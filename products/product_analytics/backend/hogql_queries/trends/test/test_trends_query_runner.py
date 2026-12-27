@@ -2635,6 +2635,46 @@ class TestTrendsQueryRunner(ClickhouseTestMixin, APIBaseTest):
 
         assert results_by_breakdown["[2,3.01]"]["data"] == [0, 200.0, 0]
 
+    def test_trends_property_min_with_breakdown(self):
+        """
+        Property-value minimum with a breakdown must keep real minima, not collapse to 0.
+
+        arrayFold over breakdown totals used to seed with 0, so least(0, positive) wiped
+        every series on line charts (table display skipped that path and looked fine).
+        """
+        self._create_events(
+            [
+                SeriesFixture(
+                    distinct_id="p1",
+                    events=[Series(event="$pageview", timestamps=["2020-01-12T12:00:00Z"])],
+                    properties={"$browser": "Chrome", "duration": 10},
+                ),
+                SeriesFixture(
+                    distinct_id="p2",
+                    events=[Series(event="$pageview", timestamps=["2020-01-12T12:00:00Z"])],
+                    properties={"$browser": "Chrome", "duration": 20},
+                ),
+                SeriesFixture(
+                    distinct_id="p3",
+                    events=[Series(event="$pageview", timestamps=["2020-01-12T12:00:00Z"])],
+                    properties={"$browser": "Firefox", "duration": 30},
+                ),
+            ]
+        )
+
+        response = self._run_trends_query(
+            "2020-01-11",
+            "2020-01-13",
+            IntervalType.DAY,
+            [EventsNode(event="$pageview", math=PropertyMathType.MIN, math_property="duration")],
+            None,
+            BreakdownFilter(breakdown="$browser", breakdown_type=BreakdownType.EVENT),
+        )
+
+        results_by_breakdown = {r["breakdown_value"]: r for r in response.results}
+        assert results_by_breakdown["Chrome"]["data"] == [0, 10.0, 0]
+        assert results_by_breakdown["Firefox"]["data"] == [0, 30.0, 0]
+
     def test_trends_breakdown_histogram_with_unsupported_math_type_raises_validation_error(self):
         with pytest.raises(DRFValidationError) as exc_info:
             self._run_trends_query(

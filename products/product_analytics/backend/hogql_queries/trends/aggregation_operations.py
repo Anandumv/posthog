@@ -295,6 +295,19 @@ class AggregationOperations(DataWarehouseInsightQueryMixin):
             # Default to sum for count, total, sum, etc.
             return "acc[i] + x[i]"
 
+    def get_array_fold_initial_value(self) -> str:
+        """
+        Identity seed for arrayFold over breakdown totals.
+
+        min/max must not seed with 0: least(0, positive) and greatest(0, negative)
+        would collapse every bucket to 0.
+        """
+        if self.series.math == "max":
+            return "-inf"
+        if self.series.math == "min":
+            return "inf"
+        return "reinterpretAsFloat64(0)"
+
     def _get_math_chain(self) -> list[str | int]:
         if not self.series.math_property:
             raise ValueError("No math property set")
